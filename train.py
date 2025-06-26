@@ -1,6 +1,10 @@
 # -*- coding: utf-8 -*-#
 
 import os, json, random
+
+os.environ["CUDA_VISIBLE_DEVICES"] = '2'
+os.environ["HF_ENDPOINT"] = 'https://hf-mirror.com'
+
 import numpy as np
 import torch
 from models.module import ModelManager
@@ -10,6 +14,8 @@ from utils.config import *
 import fitlog
 
 if __name__ == "__main__":
+    torch.autograd.set_detect_anomaly(True)
+
     fitlog.set_log_dir("logs/")
     fitlog.add_hyper(args)
     fitlog.add_hyper_in_file(__file__)

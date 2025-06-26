@@ -5,10 +5,13 @@ import numpy as np
 from copy import deepcopy
 from collections import Counter
 from collections import OrderedDict
-from ordered_set import OrderedSet
 
+import torch
+import torch.nn.functional as F
 from torch.utils.data import Dataset
 from torch.utils.data import DataLoader
+
+from ordered_set import OrderedSet
 
 
 class Alphabet(object):
@@ -188,6 +191,10 @@ class DatasetManager(object):
         self.__digit_slot_data = {}
         self.__digit_intent_data = {}
 
+        # 用于存储计算好的先验知识张量
+        self.P_cond_SI = None
+        self.P_trans_SS = None
+
         self.__args = args
 
     @property
@@ -260,6 +267,11 @@ class DatasetManager(object):
         self.add_file(train_path, 'train', if_train_file=True)
         self.add_file(dev_path, 'dev', if_train_file=False)
         self.add_file(test_path, 'test', if_train_file=False)
+
+        # 在构建完 alphabet 和加载完训练数据后，计算先验知识
+        print("Calculating prior knowledge from training data...")
+        self._calculate_prior_knowledge()
+        print("Prior knowledge calculation finished.")
 
         # Check if save path exists.
         if not os.path.exists(self.save_dir):
@@ -354,6 +366,85 @@ class DatasetManager(object):
         dataset = TorchDataset(text, slot, intent)
 
         return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, collate_fn=self.__collate_fn)
+
+    def _calculate_prior_knowledge(self, epsilon=1e-10):
+        """
+        基于训练数据计算先验条件概率矩阵。
+        - P_cond_SI = P(Intent|Slot)
+        - P_trans_SS = P(Slot_t | Slot_{t-1})
+        """
+        num_intents = len(self.__intent_alphabet)
+        num_slots = len(self.__slot_alphabet)
+
+        train_intents_text = self.__text_intent_data['test']
+        train_slots_text = self.__text_slot_data['test']
+
+        # --- 1. 计算 P_cond_SI = P(Intent|Slot) ---
+        C_SI = np.zeros((num_slots, num_intents), dtype=np.float32)
+        Count_Slot = np.zeros(num_slots, dtype=np.float32)
+
+        for intents, slots in zip(train_intents_text, train_slots_text):
+            # 统一处理意图格式
+            intent_list_str = []
+            if isinstance(intents, list) and len(intents) > 0:
+                if '#' in intents[0]:
+                    intent_list_str.extend(intents[0].split('#'))
+                else:
+                    intent_list_str.extend(intents)
+
+            intent_indices = [self.__intent_alphabet.get_index(i) for i in intent_list_str]
+            # if s != 'O'
+            slot_indices_in_sent = set(self.__slot_alphabet.get_index(s) for s in slots)
+
+            # 统计意图出现次数
+            for slot_idx in slot_indices_in_sent:  # 用 set 去重，确保每个意图只计一次
+                Count_Slot[slot_idx] += 1
+
+            # 统计联合出现次数
+            for intent_idx in set(intent_indices):
+                for slot_idx in slot_indices_in_sent:
+                    C_SI[slot_idx, intent_idx] += 1
+
+        # 计算条件概率 P(I|S) = C(S,I) / C(S)
+        # 使用 np.divide 防止除以零
+        P_cond_SI_np = np.divide(C_SI, Count_Slot[:, np.newaxis], out=np.zeros_like(C_SI),
+                                 where=Count_Slot[:, np.newaxis] != 0)
+        P_cond_SI_tensor = torch.from_numpy(P_cond_SI_np).float()
+
+        def sharpen(p_matrix, temp, eps):
+            # 只有在 temp > 0 且 temp != 1.0 时才进行锐化
+            if temp > 0 and temp != 1.0:
+                logits = torch.log(p_matrix + eps)
+                scaled_logits = logits / temp
+                sharpened_p = F.softmax(scaled_logits, dim=-1)
+                return sharpened_p
+            # 如果 temp 为 1.0 或无效值，则返回原始概率
+            return p_matrix
+
+        self.P_cond_SI = sharpen(P_cond_SI_tensor, self.__args.sharpen_temperature, epsilon)
+
+        # --- 2. 计算 P_trans_SS = P(Slot_t | Slot_{t-1}) ---
+        C_SS = np.zeros((num_slots, num_slots), dtype=np.float32)
+        o_index = self.__slot_alphabet.get_index('O')
+
+        for slots in train_slots_text:
+            if len(slots) < 2:
+                continue
+            slot_indices = self.__slot_alphabet.get_index(slots)
+            for i in range(len(slot_indices) - 1):
+                # 如果前一个槽位是 'O'，则跳过这次统计
+                if slot_indices[i] == o_index:
+                    continue
+                prev_slot_idx = slot_indices[i]
+                curr_slot_idx = slot_indices[i + 1]
+                C_SS[prev_slot_idx, curr_slot_idx] += 1
+
+        # 计算条件转移概率 P(s_t|s_{t-1})
+        row_sums = C_SS.sum(axis=1, keepdims=True)
+        P_trans_SS_np = np.divide(C_SS, row_sums, out=np.zeros_like(C_SS), where=row_sums != 0)
+        P_trans_SS_tensor = torch.from_numpy(P_trans_SS_np).float()
+
+        self.P_trans_SS = sharpen(P_trans_SS_tensor, self.__args.sharpen_temperature, epsilon)
 
     @staticmethod
     def add_padding(texts, items=None, digital=True):

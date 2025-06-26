@@ -3,14 +3,12 @@
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from mpmath import sigmoid
-from sklearn.metrics import f1_score
-from torch.autograd import Variable
 import torch.nn.functional as F
+from torch.optim.lr_scheduler import ReduceLROnPlateau
+from sklearn.metrics import f1_score
 
 import os
 import time
-import random
 import numpy as np
 from tqdm import tqdm
 from collections import Counter
@@ -71,9 +69,11 @@ class Processor(object):
             time_con = time.time() - time_start
             print("The model has been loaded into GPU and cost {:.6f} seconds.\n".format(time_con))
 
-        # CRF损失函数
-        # self.__criterion_slot = nn.BCEWithLogitsLoss()
         self.__criterion_intent = nn.BCEWithLogitsLoss(reduction='sum')
+        self.__criterion_slot = self.__model.crf
+
+        self.__P_cond_SI = dataset.P_cond_SI.cuda()
+        self.__P_trans_SS = dataset.P_trans_SS.cuda()
 
         self.__optimizer = optim.AdamW(
             self.__model.parameters(),
@@ -81,27 +81,13 @@ class Processor(object):
             weight_decay=self.__dataset.l2_penalty  # 假设超参数在 self.__args
         )
 
-        # try:
-        #     encoder_params = self.__model.encoder.parameters()
-        #     slot_decoder_params = self.__model.slot_decoder.parameters()
-        #     intent_decoder_params = self.__model.intent_decoder.parameters()
-        # except AttributeError as e:
-        #     print("Error: Could not find model sub-modules (.encoder, .slot_decoder, .intent_decoder).")
-        #     print("Please make sure your main model class exposes these modules.")
-        #     raise e
-        #
-        #     # 3. 创建参数组列表
-        # param_groups = [
-        #     {'params': encoder_params, 'lr': base_lr},
-        #     {'params': slot_decoder_params, 'lr': slot_decoder_lr},
-        #     {'params': intent_decoder_params, 'lr': intent_decoder_lr}
-        # ]
-        #
-        # # 4. 初始化优化器
-        # self.__optimizer = optim.AdamW(
-        #     param_groups,
-        #     weight_decay=self.__dataset.l2_penalty
-        # )
+        self.__scheduler = ReduceLROnPlateau(
+            self.__optimizer,
+            mode='max',  # 'max'表示监控的指标越大越好, 'min'表示越小越好
+            factor=0.5,  # 当指标不再提升时，学习率乘以该因子 (e.g., 0.0005 -> 0.00025)
+            patience=50,  # 指标连续n个epoch没有提升，就降低学习率
+            min_lr=5e-6  # 学习率最小不低于这个值
+        )
 
         if self.__load_dir:
             if self.args.gpu:
@@ -121,6 +107,7 @@ class Processor(object):
         dataloader = self.__dataset.batch_delivery('train')
         for epoch in range(0, self.__dataset.num_epoch):
             total_slot_loss, total_intent_loss = 0.0, 0.0
+            total_reg_si_loss, total_reg_ss_loss = 0.0, 0.0
             time_start = time.time()
             self.__model.train()
 
@@ -144,41 +131,56 @@ class Processor(object):
                 text_var = torch.LongTensor(padded_text)
                 intent_var = torch.Tensor(sorted_intent_multi_hot)
                 slot_var = torch.LongTensor(sorted_slot)
-
-                slot_target_one_hot = F.one_hot(slot_var, num_classes=len(self.__dataset.slot_alphabet)).float()
+                # slot_target_one_hot = F.one_hot(slot_var, num_classes=len(self.__dataset.slot_alphabet)).float()
 
                 if self.args.gpu:
                     text_var = text_var.cuda()
                     slot_var = slot_var.cuda()
-                    slot_target_one_hot = slot_target_one_hot.cuda()
                     intent_var = intent_var.cuda()
 
-                # todo 第一个
-                intent_logits, _, slot_loss, _ = self.__model(text_var, intent_var.float(), slot_var.float())
+                # 1. 调用模型，并获取所有需要的输出
+                intent_logits, _, intent_probs_per_token, slot_emissions, _, slot_probs_per_token = self.__model(text_var)
 
-                # todo 这里要看 损失值是不是真的正常
-                # print(F.sigmoid(intent_logits)[:5])
-                # print(intent_var[:5])
+                # 2. 计算主损失
+                mask = (text_var != self.__model.padding_idx).to(torch.uint8)
                 intent_loss = self.__criterion_intent(intent_logits, intent_var.float())
-                # print(intent_loss)
+                slot_loss = -self.__criterion_slot(slot_emissions, slot_var, mask, reduction='sum')
 
-                # print(slot_logits)
-                # print(slot_target_one_hot)
-                # slot_loss = self.__criterion_slot(slot_logits, slot_target_one_hot)
-                # print(slot_loss)
+                # 3. 计算正则化损失
+                reg_loss_si = self.calculate_reg_loss_si(
+                    intent_probs_per_token,
+                    slot_probs_per_token,
+                    mask
+                )
+                reg_loss_ss = self.calculate_reg_loss_ss(
+                    slot_probs_per_token,
+                    mask
+                )
 
+                # 4. 计算总损失
+                # 将主损失和正则化损失加权求和
                 intent_loss_alpha = self.args.intent_loss_alpha
                 slot_loss_alpha = self.args.slot_loss_alpha
 
-                batch_loss = intent_loss_alpha * intent_loss + slot_loss_alpha * slot_loss
+                batch_loss = slot_loss_alpha * slot_loss + intent_loss_alpha * intent_loss
+
+                # 正则化权重
+                reg_si_alpha = self.args.reg_si_alpha
+                reg_ss_alpha = self.args.reg_ss_alpha
+
+                if batch_loss < 50000:
+                    batch_loss += reg_si_alpha * reg_loss_si + reg_ss_alpha * reg_loss_ss
 
                 self.__optimizer.zero_grad()
                 batch_loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.__model.parameters(), max_norm=5.0)
                 self.__optimizer.step()
 
                 try:
                     total_slot_loss += slot_loss_alpha * slot_loss.cpu().item()
                     total_intent_loss += intent_loss_alpha * intent_loss.cpu().item()
+                    total_reg_si_loss += reg_si_alpha * reg_loss_si.cpu().item()
+                    total_reg_ss_loss += reg_ss_alpha * reg_loss_ss.cpu().item()
                 except AttributeError:
                     total_slot_loss += slot_loss_alpha * slot_loss.cpu().data.numpy()[0]
                     total_intent_loss += intent_loss_alpha * intent_loss.cpu().data.numpy()[0]
@@ -202,8 +204,9 @@ class Processor(object):
 
 
             print(
-                '[Epoch {:2d}]: The total slot loss on train data is {:2.6f}, intent data is {:2.6f}, cost ' \
-                'about {:2.6} seconds.'.format(epoch, total_slot_loss, total_intent_loss, time_con)
+                '[Epoch {:2d}]: The total slot loss on train data is {:2.6f}, intent data is {:2.6f}, ' \
+                's2i reg is {:2.6f}, s2s reg is {:2.6f}, cost about {:2.6} seconds.' \
+                ''.format(epoch, total_slot_loss, total_intent_loss, total_reg_si_loss, total_reg_ss_loss, time_con)
             )
 
 
@@ -213,6 +216,14 @@ class Processor(object):
                 test_batch=self.__batch_size,
                 args=self.args
             )
+
+            # 动态更新学习率
+            old_lr = self.__optimizer.param_groups[0]['lr']
+            self.__scheduler.step(dev_sent_acc_score)
+            new_lr = self.__optimizer.param_groups[0]['lr']
+            if new_lr < old_lr:
+                print(f"【Learning rate reduced from {old_lr} to {new_lr}】")
+
             fitlog.add_metric({
                 "dev": {
                     "slot f1": dev_slot_f1_score,
@@ -224,29 +235,23 @@ class Processor(object):
             },step=epoch)
 
 
-            test_slot_f1, test_intent_f1, test_slot_acc, test_intent_acc, test_sent_acc = self.estimate(
-                if_dev=False, test_batch=self.__batch_size, args=self.args
-            )
-            fitlog.add_metric({
-                "test": {
-                    "slot f1": test_slot_f1,
-                    "intent f1": test_intent_f1,
-                    "slot acc": test_slot_acc,
-                    "intent acc": test_intent_acc,
-                    "exact acc": test_sent_acc
-                }
-            }, step=epoch)
-
-
-            if test_sent_acc >= best_dev_sent or dev_intent_acc_score >= best_dev_intent:
-                # or dev_slot_f1_score >= best_dev_slot
+            if dev_sent_acc_score >= best_dev_sent or dev_slot_f1_score >= best_dev_slot or dev_intent_acc_score >= best_dev_intent:
                 no_improve = 0
                 best_epoch = epoch
                 best_dev_sent = dev_sent_acc_score
 
-                print('[Epoch {:2d}]: In test process, the slot f1 score is {:2.6f}, the intent f1 score is {:.6f}, '
-                      'the slot acc score is {:.6f}, the intent acc score is {:.6f}, the semantic acc is {:.6f}.'.
-                      format(epoch, test_slot_f1, test_intent_f1, test_slot_acc, test_intent_acc, test_sent_acc))
+                test_slot_f1, test_intent_f1, test_slot_acc, test_intent_acc, test_sent_acc = self.estimate(
+                    if_dev=False, test_batch=self.__batch_size, args=self.args
+                )
+                fitlog.add_metric({
+                    "test": {
+                        "slot f1": test_slot_f1,
+                        "intent f1": test_intent_f1,
+                        "slot acc": test_slot_acc,
+                        "intent acc": test_intent_acc,
+                        "exact acc": test_sent_acc
+                    }
+                }, step=epoch)
 
                 model_save_dir = os.path.join(self.__dataset.save_dir, "model")
                 if not os.path.exists(model_save_dir):
@@ -258,6 +263,7 @@ class Processor(object):
                 fitlog.add_best_metric(
                     {"dev": {"slot f1": dev_slot_f1_score,
                              "intent f1": dev_intent_f1_score,
+                             "slot acc": dev_slot_acc_score,
                              "intent acc": dev_intent_acc_score,
                              "exact acc": dev_sent_acc_score
                              }
@@ -266,6 +272,7 @@ class Processor(object):
                 fitlog.add_best_metric(
                     {"test": {"slot f1": test_slot_f1,
                               "intent f1": test_intent_f1,
+                              "slot acc": test_slot_acc,
                               "intent acc": test_intent_acc,
                               "exact acc": test_sent_acc
                               }
@@ -275,9 +282,13 @@ class Processor(object):
                 torch.save(self.__dataset, os.path.join(model_save_dir, 'dataset.pkl'))
 
                 time_con = time.time() - time_start
-                print('[Epoch {:2d}]: In vali process, the slot f1 score is {:2.6f}, ' \
-                      'the intent f1 score is {:2.6f}, the slot acc score is {:2.6f}, the intent acc score is {:2.6f}, the semantic acc is {:2.6f}, cost about {:2.6f} seconds.\n'.format(
-                    epoch, dev_slot_f1_score, dev_intent_f1_score, dev_slot_acc_score, dev_intent_acc_score, dev_sent_acc_score, time_con))
+                print('[Epoch {:2d}]: In vali process, the slot f1 score is {:2.6f}, the intent f1 score is {:2.6f}, '
+                      'the slot acc score is {:2.6f}, the intent acc score is {:2.6f}, the semantic acc is {:2.6f}.'.format(
+                    epoch, dev_slot_f1_score, dev_intent_f1_score, dev_slot_acc_score, dev_intent_acc_score, dev_sent_acc_score))
+
+                print('[Epoch {:2d}]: In test process, the slot f1 score is {:2.6f}, the intent f1 score is {:.6f}, '
+                      'the slot acc score is {:.6f}, the intent acc score is {:.6f}, the semantic acc is {:.6f}.\n'.
+                      format(epoch, test_slot_f1, test_intent_f1, test_slot_acc, test_intent_acc, test_sent_acc))
             else:
                 no_improve += 1
                 # self.__lr_scheduler.step()
@@ -315,7 +326,7 @@ class Processor(object):
         intent_acc_score = Evaluator.intent_acc(pred_intent, real_intent)
         sent_acc = Evaluator.semantic_acc(pred_slot, real_slot, pred_intent, real_intent)
 
-        print("slot f1: {}, intent f1: {}, slot acc: {}, intent acc: {}, exact acc: {}".format(
+        print("slot f1: {:2.8f}, intent f1: {:2.8f}, slot acc: {:2.8f}, intent acc: {:2.8f}, exact acc: {:2.8f}".format(
             slot_f1_score, intent_f1_score, slot_acc_score, intent_acc_score, sent_acc))
 
         if not if_dev:
@@ -331,6 +342,80 @@ class Processor(object):
                 fw.write('\n\n')
 
         return slot_f1_score, intent_f1_score, slot_acc_score, intent_acc_score, sent_acc
+
+    def calculate_reg_loss_si(self, probs_per_token_intent, probs_per_token_slot, padding_mask, epsilon=1e-10):
+        """
+        计算 Intent-Slot 正则化损失。
+        对每个 token，计算由其意图预测引导的“期望槽位分布”，并用其指导真实的槽位预测。
+        期望槽位分布的计算基于“锐化”后的先验知识。
+
+        Args:
+            probs_per_token_intent (Tensor): 模型的词元级意图预测概率, shape: [B, L, K]
+            probs_per_token_slot (Tensor): 模型的词元级槽位预测概率, shape: [B, L, M]
+            padding_mask (Tensor): padding 掩码, True 代表是 padding 位置, shape: [B, L]
+        """
+        # --- Step 1: 计算每个 token 上的期望意图分布 ---
+        # 使用的是 P(Intent|Slot) 的先验知识 self.P_cond_SI
+        # 逻辑: q_S_t · P(I|S)
+        # 矩阵维度: [B, L, M] @ [M, K] -> [B, L, K]
+        # M = num_slots, K = num_intents
+        p_intent_expected = probs_per_token_slot @ self.__P_cond_SI
+
+        # --- Step 2: 计算 token-wise 的交叉熵损失 ---
+        # 我们希望模型的意图预测分布 q(I) (probs_per_token_intent)
+        # 逼近我们基于槽位预测推导出的期望意图分布 p(I) (p_intent_expected)。
+        # 交叉熵 H(p, q) = -Σ p(x) * log(q(x))
+        # [B, L, K]
+        token_wise_loss = -torch.sum(p_intent_expected * torch.log(probs_per_token_intent + epsilon), dim=-1)
+
+        # --- Step 3: 对损失进行聚合 ---
+        # 使用掩码，只对真实 token 的损失进行求和，True for no padding
+        loss = torch.sum(token_wise_loss * padding_mask.float())
+
+        return loss
+
+    def calculate_reg_loss_ss(self, probs_per_token_slot, padding_mask, epsilon=1e-10):
+        """
+        计算 Slot-Slot 转移概率一致性的 KL 散度损失。
+        使用锐化后的先验知识 P_sharpened_SS。
+
+        Args:
+            probs_per_token_slot (Tensor): 模型的词元级槽位预测概率, shape: [B, L, M]
+            padding_mask (Tensor): padding 掩码, True 代表是 padding 位置, shape: [B, L]
+        """
+        # 获取 'O' 的索引
+        o_index = self.__dataset.slot_alphabet.get_index('O')
+
+        # 创建一个 mask 来排除 'O' 作为前置槽位
+        # M 是槽位总数
+        M = probs_per_token_slot.size(-1)
+        # 创建一个全1的向量，只把 'O' 的位置设为 0
+        not_o_mask = torch.ones(M).cuda()
+        not_o_mask[o_index] = 0
+
+        # 计算模型内生的经验转移概率矩阵 Q_trans_SS (这部分逻辑不变)
+        p_prev = probs_per_token_slot[:, :-1, :]
+        p_curr = probs_per_token_slot[:, 1:, :]
+        Q_joint_trans_per_step = p_prev.unsqueeze(-1) * p_curr.unsqueeze(-2)
+
+        # padding_mask: True for real token
+        valid_transitions_mask = (padding_mask[:, :-1] & padding_mask[:, 1:]).float()
+        Q_joint_trans_per_step *= valid_transitions_mask.unsqueeze(-1).unsqueeze(-1)
+
+        Q_joint_trans_sum = torch.sum(Q_joint_trans_per_step, dim=(0, 1))
+
+        # 在计算前，将与 'O' 相关的联合信念清零 ---
+        # not_o_mask.unsqueeze(-1) -> [M, 1]
+        # 这样乘法会广播，将 Q_joint_trans_sum 的第 o_index 行全部置为 0
+        Q_joint_trans_sum_masked = Q_joint_trans_sum * not_o_mask.unsqueeze(-1)
+
+        Q_prev_sum = torch.sum(Q_joint_trans_sum_masked, dim=1)
+        Q_trans_SS = torch.div(Q_joint_trans_sum_masked, Q_prev_sum.unsqueeze(-1) + epsilon)
+
+        # 比较模型内生的转移矩阵 Q_trans_SS 和锐化后的先验转移矩阵 P_sharpened_SS
+        loss = F.kl_div((Q_trans_SS + epsilon).log(), self.__P_trans_SS, reduction='sum')
+        return loss
+
 
     @staticmethod
     def validate(model_path, dataset, batch_size, num_intent, args):
@@ -408,11 +493,10 @@ class Processor(object):
                 var_text = var_text.cuda()
 
             # todo 第二个
-            _, intent_probs, _, slot_predictions = model(var_text)
-
+            _, intent_probs, _, _, slot_predicts, _ = model(var_text)
 
             predicted_intent_labels_bool = (intent_probs > args.intent_threshold)
-            predicted_slot_labels = slot_predictions # (B, S)
+            predicted_slot_labels = slot_predicts # (B, S)
 
             actual_current_batch_size = predicted_intent_labels_bool.size(0)
             for i in range(actual_current_batch_size):

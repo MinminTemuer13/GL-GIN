@@ -3,7 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import math
 
-from models.components import RMSNorm, SwiGLUFFN
+from Differential.components import RMSNorm, SwiGLUFFN
 
 
 # --- 模块 1: 旋转位置编码 (RotaryEmbedding) ---
