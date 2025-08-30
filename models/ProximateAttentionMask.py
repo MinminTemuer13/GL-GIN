@@ -77,6 +77,7 @@ class ProximateAttentionMask(nn.Module):
         if prev_affinity is not None:
             # affinity_scores = prev_affinity + (1 - prev_affinity) * affinity_scores
             affinity_scores = prev_affinity / 2 + affinity_scores / 2
+            # affinity_scores = (prev_affinity + 1) * affinity_scores / 2
             # affinity_scores = F.softmax(prev_affinity + affinity_scores, dim=-1)
 
         return affinity_scores
@@ -108,7 +109,7 @@ class ProximateAttentionMask(nn.Module):
         log_diff = cumsum_expanded_j - cumsum_expanded_i  # [batch_size, seq_len, seq_len]
 
         # 增加安全措施，避免梯度爆炸
-        LOG_CLAMP_VALUE = 50.0
+        LOG_CLAMP_VALUE = 80.0
         log_diff = torch.clamp(log_diff, max=LOG_CLAMP_VALUE)
 
         # 创建上三角掩码

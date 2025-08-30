@@ -16,13 +16,9 @@ class SlotDecoder(nn.Module):
         self.hidden_dim = hidden_dim
         self.dropout_rate = dropout_rate
 
-        self.emissions_fc = SwiGLUFFN(hidden_dim, hidden_dim * 8 // 3, num_slot_labels)
-        # nn.Sequential(
-        #     nn.Linear(hidden_dim, hidden_dim // 3),
-        #     nn.LeakyReLU(),
-        #     nn.Dropout(dropout_rate),
-        #     nn.Linear(hidden_dim // 3, num_slot_labels)
-        # )
+        self.emissions_fc = nn.Linear(hidden_dim, num_slot_labels)
+        # SwiGLUFFN(hidden_dim, hidden_dim * 8 // 3, num_slot_labels)
+        # nn.Linear(hidden_dim, num_slot_labels)
 
     def forward(self, token_encodings, padding_mask=None):
         """

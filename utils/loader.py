@@ -12,6 +12,7 @@ from torch.utils.data import Dataset
 from torch.utils.data import DataLoader
 
 from ordered_set import OrderedSet
+from transformers import PreTrainedTokenizerBase
 
 
 class Alphabet(object):
@@ -174,10 +175,12 @@ class TorchDataset(Dataset):
 
 class DatasetManager(object):
 
-    def __init__(self, args):
+    def __init__(self, args, tokenizer: PreTrainedTokenizerBase):
+        self.tokenizer = tokenizer  # 存储 tokenizer
+        self.__args = args
 
-        # Instantiate alphabet objects.
-        self.__word_alphabet = Alphabet('word', if_use_pad=True, if_use_unk=True)
+        # 彻底删除 self.__word_alphabet 和 self.__digit_word_data
+        # self.__word_alphabet = Alphabet('word', if_use_pad=True, if_use_unk=True)
         self.__slot_alphabet = Alphabet('slot', if_use_pad=False, if_use_unk=False)
         self.__intent_alphabet = Alphabet('intent', if_use_pad=False, if_use_unk=False)
 
@@ -187,15 +190,13 @@ class DatasetManager(object):
         self.__text_intent_data = {}
 
         # Record the serialization of dataset.
-        self.__digit_word_data = {}
+        # self.__digit_word_data = {}
         self.__digit_slot_data = {}
         self.__digit_intent_data = {}
 
         # 用于存储计算好的先验知识张量
         self.P_cond_SI = None
         self.P_trans_SS = None
-
-        self.__args = args
 
     @property
     def test_sentence(self):
@@ -220,6 +221,10 @@ class DatasetManager(object):
     @property
     def batch_size(self):
         return self.__args.batch_size
+
+    @property
+    def pretrained_learning_rate(self):
+        return self.__args.pretrained_learning_rate
 
     @property
     def learning_rate(self):
@@ -249,6 +254,7 @@ class DatasetManager(object):
         print('\tnumber of test sample:                     {};'.format(len(self.__text_word_data['test'])))
         print('\tnumber of epoch:						    {};'.format(self.num_epoch))
         print('\tbatch size:							    {};'.format(self.batch_size))
+        print('\tpretrained learning rate:					{};'.format(self.pretrained_learning_rate))
         print('\tlearning rate:							    {};'.format(self.learning_rate))
         print('\trandom seed:							    {};'.format(self.__args.random_state))
         print('\trate of l2 penalty:					    {};'.format(self.l2_penalty))
@@ -278,7 +284,7 @@ class DatasetManager(object):
             os.mkdir(self.save_dir)
 
         alphabet_dir = os.path.join(self.__args.save_dir, "alphabet")
-        self.__word_alphabet.save_content(alphabet_dir)
+        # self.__word_alphabet.save_content(alphabet_dir)
         self.__slot_alphabet.save_content(alphabet_dir)
         self.__intent_alphabet.save_content(alphabet_dir)
 
@@ -300,23 +306,25 @@ class DatasetManager(object):
                    self.__text_intent_data[data_name]
 
     def add_file(self, file_path, data_name, if_train_file):
-        text, slot, intent = self.__read_file(file_path)
+        # text_words 是 [[word1, word2], [word3, word4]]
+        # slot_labels 是 [[label1, label2], [label3, label4]]
+        text_words, slot_labels, intent_labels = self.__read_file(file_path)
 
-        if if_train_file:
-            self.__word_alphabet.add_instance(text)
-        self.__slot_alphabet.add_instance(slot)
-        self.__intent_alphabet.add_instance(intent, multi_intent=True)
+        # if if_train_file:
+        #     self.__word_alphabet.add_instance(text)
+        self.__slot_alphabet.add_instance(slot_labels)
+        self.__intent_alphabet.add_instance(intent_labels, multi_intent=True)
 
         # Record the raw text of dataset.
-        self.__text_word_data[data_name] = text
-        self.__text_slot_data[data_name] = slot
-        self.__text_intent_data[data_name] = intent
+        self.__text_word_data[data_name] = text_words
+        self.__text_slot_data[data_name] = slot_labels
+        self.__text_intent_data[data_name] = intent_labels
 
         # Serialize raw text and stored it.
-        self.__digit_word_data[data_name] = self.__word_alphabet.get_index(text)
+        # self.__digit_word_data[data_name] = self.__word_alphabet.get_index(text)
         if if_train_file:
-            self.__digit_slot_data[data_name] = self.__slot_alphabet.get_index(slot)
-            self.__digit_intent_data[data_name] = self.__intent_alphabet.get_index(intent, multi_intent=True)
+            self.__digit_slot_data[data_name] = self.__slot_alphabet.get_index(slot_labels)
+            self.__digit_intent_data[data_name] = self.__intent_alphabet.get_index(intent_labels, multi_intent=True)
 
     @staticmethod
     def __read_file(file_path):
@@ -336,11 +344,12 @@ class DatasetManager(object):
                 if len(items) == 1:
                     texts.append(text)
                     slots.append(slot)
-                    if "/" not in items[0]:
-                        intents.append(items)
+
+                    intent_string = items[0]
+                    if "#" in intent_string:
+                        intents.append(intent_string.split('#'))
                     else:
-                        new = items[0].split("/")
-                        intents.append([new[1]])
+                        intents.append([intent_string])
 
                     # clear buffer lists.
                     text, slot = [], []
@@ -350,6 +359,23 @@ class DatasetManager(object):
                     slot.append(items[1].strip())
 
         return texts, slots, intents
+
+    # 3. 提供一个新的方法来获取处理好的数据
+    def get_processed_data(self, data_name, is_digital=True):
+        words = self.__text_word_data[data_name]
+        slots = self.__digit_slot_data[data_name] if is_digital else self.__text_slot_data[data_name]
+        intents = self.__digit_intent_data[data_name] if is_digital else self.__text_intent_data[data_name]
+
+        # 将数据打包成一个列表，方便后续处理
+        # 格式: [{'words': [w1, w2], 'slots': [s1, s2], 'intents': [i1, i2]}, ...]
+        examples = []
+        for i in range(len(words)):
+            examples.append({
+                "words": words[i],
+                "slots": slots[i],
+                "intents": intents[i]
+            })
+        return examples
 
     def batch_delivery(self, data_name, batch_size=None, is_digital=True, shuffle=True):
         if batch_size is None:
@@ -376,11 +402,11 @@ class DatasetManager(object):
         num_intents = len(self.__intent_alphabet)
         num_slots = len(self.__slot_alphabet)
 
-        train_intents_text = self.__text_intent_data['test']
-        train_slots_text = self.__text_slot_data['test']
+        train_intents_text = self.__text_intent_data['train']
+        train_slots_text = self.__text_slot_data['train']
 
         # --- 1. 计算 P_cond_SI = P(Intent|Slot) ---
-        C_SI = np.zeros((num_slots, num_intents), dtype=np.float32)
+        Count_SI = np.zeros((num_slots, num_intents), dtype=np.float32)
         Count_Slot = np.zeros(num_slots, dtype=np.float32)
 
         for intents, slots in zip(train_intents_text, train_slots_text):
@@ -394,20 +420,21 @@ class DatasetManager(object):
 
             intent_indices = [self.__intent_alphabet.get_index(i) for i in intent_list_str]
             # if s != 'O'
-            slot_indices_in_sent = set(self.__slot_alphabet.get_index(s) for s in slots)
+            slot_indices = [self.__slot_alphabet.get_index(s) for s in slots]
+            # set(self.__slot_alphabet.get_index(s) for s in slots)
 
-            # 统计意图出现次数
-            for slot_idx in slot_indices_in_sent:  # 用 set 去重，确保每个意图只计一次
+            # 统计槽位出现次数
+            for slot_idx in slot_indices:
                 Count_Slot[slot_idx] += 1
 
             # 统计联合出现次数
             for intent_idx in set(intent_indices):
-                for slot_idx in slot_indices_in_sent:
-                    C_SI[slot_idx, intent_idx] += 1
+                for slot_idx in slot_indices:
+                    Count_SI[slot_idx, intent_idx] += 1
 
         # 计算条件概率 P(I|S) = C(S,I) / C(S)
         # 使用 np.divide 防止除以零
-        P_cond_SI_np = np.divide(C_SI, Count_Slot[:, np.newaxis], out=np.zeros_like(C_SI),
+        P_cond_SI_np = np.divide(Count_SI, Count_Slot[:, np.newaxis], out=np.zeros_like(Count_SI),
                                  where=Count_Slot[:, np.newaxis] != 0)
         P_cond_SI_tensor = torch.from_numpy(P_cond_SI_np).float()
 
@@ -422,6 +449,13 @@ class DatasetManager(object):
             return p_matrix
 
         self.P_cond_SI = sharpen(P_cond_SI_tensor, self.__args.sharpen_temperature, epsilon)
+
+        # torch.set_printoptions(threshold=2200)
+        # print(P_cond_SI_tensor)
+        # print(self.P_cond_SI)
+        #
+        # print([self.__slot_alphabet.get_instance(i) for i in range(self.__slot_alphabet.__len__())])
+        # print([self.__intent_alphabet.get_instance(i) for i in range(self.__intent_alphabet.__len__())])
 
         # --- 2. 计算 P_trans_SS = P(Slot_t | Slot_{t-1}) ---
         C_SS = np.zeros((num_slots, num_slots), dtype=np.float32)

@@ -19,16 +19,15 @@ class IntentDecoder(nn.Module):
         self.dropout = nn.Dropout(dropout_rate)
 
         # 1. 注意力网络
-        self.attention_net = SwiGLUFFN(hidden_dim, hidden_dim // 3, 1)
-        # nn.Sequential(
-        #     nn.Linear(hidden_dim, hidden_dim // 3),
-        #     nn.LeakyReLU(),
-        #     nn.Linear(hidden_dim // 3, 1)
-        # )
+        self.attention_net = nn.Linear(hidden_dim, 1)
 
-        # 2. 意图强度预测器
+        # 2. 意图预测器
         self.intent_predictor = nn.Linear(hidden_dim, num_intents)
         # SwiGLUFFN(hidden_dim, hidden_dim // 3, num_intents)
+        # nn.Linear(hidden_dim, num_intents)
+
+        # 3. token意图预测器
+        # self.token_intent_predictor = nn.Linear(hidden_dim, num_intents)
 
 
     def forward(self, token_hidden_states, padding_mask):
@@ -49,8 +48,7 @@ class IntentDecoder(nn.Module):
         # --- Step 3: [优化] 计算概率值（用于推理预测） ---
         sentence_probs = torch.sigmoid(sentence_logits)
 
-        # --- Step 4: [优化] 计算 per-token 意图概率值（用于正则化损失） ---
+        # --- Step 4: [优化] 计算 per-token 意图强度 ---
         logits_per_token = self.intent_predictor(token_hidden_states)
-        probs_per_token = torch.sigmoid(logits_per_token)
 
-        return sentence_logits, sentence_probs, probs_per_token
+        return sentence_logits, sentence_probs, logits_per_token

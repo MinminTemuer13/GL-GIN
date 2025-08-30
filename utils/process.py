@@ -10,13 +10,18 @@ from sklearn.metrics import f1_score
 import os
 import time
 import numpy as np
+from torch.utils.data import DataLoader
 from tqdm import tqdm
 from collections import Counter
+
+from transformers import get_linear_schedule_with_warmup
 
 # Utils functions copied from Slot-gated model, origin url:
 # 	https://github.com/MiuLab/SlotGated-SLU/blob/master/utils.py
 from utils import miulab
 import fitlog
+
+from utils.loader import TorchDataset
 
 
 def multilabel2one_hot(labels, nums):
@@ -55,10 +60,17 @@ def normalize_adj(mx):
 
 class Processor(object):
 
-    def __init__(self, dataset, model, args):
+    def __init__(self, dataset, model, args, train_dl, dev_dl, test_dl, tokenizer):
         self.__dataset = dataset
         self.__model = model
         self.args = args
+
+        self.train_dataloader = train_dl
+        self.dev_dataloader = dev_dl
+        self.test_dataloader = test_dl
+
+        self.tokenizer = tokenizer
+
         self.__batch_size = args.batch_size
         self.__load_dir = args.load_dir
 
@@ -69,25 +81,52 @@ class Processor(object):
             time_con = time.time() - time_start
             print("The model has been loaded into GPU and cost {:.6f} seconds.\n".format(time_con))
 
+        self.o_slot_idx = self.__dataset.slot_alphabet.get_index('O')
+
         self.__criterion_intent = nn.BCEWithLogitsLoss(reduction='sum')
         self.__criterion_slot = self.__model.crf
+
+        self.__criterion_aux = torch.nn.CrossEntropyLoss(reduction='none')
 
         self.__P_cond_SI = dataset.P_cond_SI.cuda()
         self.__P_trans_SS = dataset.P_trans_SS.cuda()
 
+        pretrained_lr = self.__dataset.pretrained_learning_rate  # 给预训练模型用的小学习率
+        custom_lr = self.__dataset.learning_rate  # 给自己的模块用的大一点的学习率
+
+        custom_params = []
+        for name, param in self.__model.named_parameters():
+            if "__pretrained_encoder" not in name:
+                custom_params.append(param)
+
+        optimizer_grouped_parameters = [
+            # 第一组：RoBERTa的参数，使用小学习率
+            {'params': self.__model._ModelManager__pretrained_encoder.parameters(), 'lr': pretrained_lr},
+            # 第二组：你自定义模块的参数，使用大学习率
+            {'params': custom_params, 'lr': custom_lr}
+        ]
+
         self.__optimizer = optim.AdamW(
-            self.__model.parameters(),
-            lr=self.__dataset.learning_rate,  # 假设超参数在 self.__args
-            weight_decay=self.__dataset.l2_penalty  # 假设超参数在 self.__args
+            optimizer_grouped_parameters,
+            weight_decay=self.__dataset.l2_penalty
         )
 
-        self.__scheduler = ReduceLROnPlateau(
-            self.__optimizer,
-            mode='max',  # 'max'表示监控的指标越大越好, 'min'表示越小越好
-            factor=0.5,  # 当指标不再提升时，学习率乘以该因子 (e.g., 0.0005 -> 0.00025)
-            patience=50,  # 指标连续n个epoch没有提升，就降低学习率
-            min_lr=5e-6  # 学习率最小不低于这个值
-        )
+        # num_epochs = args.num_epoch
+        # num_training_steps = len(self.train_dataloader) * num_epochs
+        #
+        # warmup_ratio = 0.01
+        # num_warmup_steps = int(num_training_steps * warmup_ratio)
+        #
+        # print(f"\n--- Setting up Linear Scheduler with Warmup ---")
+        # print(f"  Total training steps: {num_training_steps}")
+        # print(f"  Warmup steps: {num_warmup_steps}")
+        # print("------------------------------------------\n")
+        #
+        # self.__scheduler = get_linear_schedule_with_warmup(
+        #     optimizer=self.__optimizer,
+        #     num_warmup_steps=num_warmup_steps,
+        #     num_training_steps=num_training_steps
+        # )
 
         if self.__load_dir:
             if self.args.gpu:
@@ -104,83 +143,88 @@ class Processor(object):
         best_dev_intent = 0.0
         best_epoch = 0
         no_improve = 0
-        dataloader = self.__dataset.batch_delivery('train')
+        # dataloader = self.__dataset.batch_delivery('train')
         for epoch in range(0, self.__dataset.num_epoch):
             total_slot_loss, total_intent_loss = 0.0, 0.0
-            total_reg_si_loss, total_reg_ss_loss = 0.0, 0.0
+            total_aux_loss = 0.0
             time_start = time.time()
             self.__model.train()
 
-            for text_batch, slot_batch, intent_batch in tqdm(dataloader, ncols=80):
-                padded_text, [sorted_slot, sorted_intent], seq_lens = self.__dataset.add_padding(
-                    text_batch, [(slot_batch, True), (intent_batch, False)])
+            for batch in tqdm(self.train_dataloader, ncols=80):
+                # 将batch中所有tensor移动到GPU
+                batch = {k: v.cuda() for k, v in batch.items() if isinstance(v, torch.Tensor)}
 
-                sorted_intent_multi_hot = []
-                for intents in sorted_intent:
-                    res = [0.] * len(self.__dataset.intent_alphabet)
-                    if len(intents) == 0:
-                        continue
-                    if isinstance(intents[0], list):
-                        for label in intents[0]:
-                            res[label] = 1.
-                    else:
-                        for label in intents:
-                            res[label] = 1.
-                    sorted_intent_multi_hot.append(res)
+                # 解包
+                input_ids = batch['input_ids']
+                slot_labels = batch['slot_labels']
+                intent_labels = batch['intent_labels']
 
-                text_var = torch.LongTensor(padded_text)
-                intent_var = torch.Tensor(sorted_intent_multi_hot)
-                slot_var = torch.LongTensor(sorted_slot)
-                # slot_target_one_hot = F.one_hot(slot_var, num_classes=len(self.__dataset.slot_alphabet)).float()
-
-                if self.args.gpu:
-                    text_var = text_var.cuda()
-                    slot_var = slot_var.cuda()
-                    intent_var = intent_var.cuda()
-
-                # 1. 调用模型，并获取所有需要的输出
-                intent_logits, _, intent_probs_per_token, slot_emissions, _, slot_probs_per_token = self.__model(text_var)
+                intent_logits, _, intent_logits_per_token, slot_emissions, _, slot_probs_per_token = self.__model(input_ids)
 
                 # 2. 计算主损失
-                mask = (text_var != self.__model.padding_idx).to(torch.uint8)
-                intent_loss = self.__criterion_intent(intent_logits, intent_var.float())
-                slot_loss = -self.__criterion_slot(slot_emissions, slot_var, mask, reduction='sum')
+                mask = batch['attention_mask'].bool() # True for non-padding
 
-                # 3. 计算正则化损失
-                reg_loss_si = self.calculate_reg_loss_si(
-                    intent_probs_per_token,
-                    slot_probs_per_token,
-                    mask
-                )
-                reg_loss_ss = self.calculate_reg_loss_ss(
-                    slot_probs_per_token,
-                    mask
-                )
+                intent_loss = self.__criterion_intent(intent_logits, intent_labels)
+
+                slot_labels_for_crf = slot_labels.clone()
+                slot_labels_for_crf[slot_labels_for_crf == -100] = self.o_slot_idx  # 替换为pad_idx
+                slot_loss = -self.__criterion_slot(slot_emissions, slot_labels_for_crf, mask, reduction='sum')
+
+
+                # 3. 计算辅助训练任务损失：确定槽位位置token的意图表达损失计算
+                if self.args.aux_loss_alpha > 0:
+                    b, s, n_intents = intent_logits_per_token.shape
+                    # 3.1 生成动态教师信号
+                    teacher_probs_static = self.__P_cond_SI[slot_labels_for_crf]
+                    intent_mask = intent_labels.unsqueeze(1)
+                    masked_probs = teacher_probs_static * intent_mask
+                    epsilon = 1e-10
+                    P_final_teacher = masked_probs / (masked_probs.sum(dim=-1, keepdim=True) + epsilon)
+
+                    # 3.2 计算辅助损失
+                    # 创建掩码，只在非'O'槽位计算损失
+                    non_o_mask = (slot_labels_for_crf != self.o_slot_idx)  # pad_idx
+
+                    if non_o_mask.any():  # 只有在batch中存在非'O'槽位时才计算
+                        # 重塑张量以适配损失函数
+                        logits_flat = intent_logits_per_token.view(-1, n_intents)
+                        teacher_flat = P_final_teacher.view(-1, n_intents)
+
+                        # 计算每个token位置的损失
+                        loss_per_token_flat = self.__criterion_aux(logits_flat, teacher_flat)
+                        loss_per_token = loss_per_token_flat.view(b, s)
+
+                        # 应用掩码并计算最终的平均损失
+                        masked_loss = loss_per_token * non_o_mask
+                        aux_loss = masked_loss.sum()  # / non_o_mask.sum()
+                    else:
+                        # 如果整个batch都没有非'O'槽位，则损失为0
+                        aux_loss = torch.tensor(0.0, device=intent_labels.device)
+                else:
+                    aux_loss = torch.tensor(0.0, device=intent_labels.device)
 
                 # 4. 计算总损失
                 # 将主损失和正则化损失加权求和
                 intent_loss_alpha = self.args.intent_loss_alpha
                 slot_loss_alpha = self.args.slot_loss_alpha
+                aux_loss_alpha = self.args.aux_loss_alpha
 
-                batch_loss = slot_loss_alpha * slot_loss + intent_loss_alpha * intent_loss
+                batch_loss = (slot_loss_alpha * slot_loss +
+                              intent_loss_alpha * intent_loss +
+                              aux_loss_alpha * aux_loss)
 
-                # 正则化权重
-                reg_si_alpha = self.args.reg_si_alpha
-                reg_ss_alpha = self.args.reg_ss_alpha
-
-                if batch_loss < 50000:
-                    batch_loss += reg_si_alpha * reg_loss_si + reg_ss_alpha * reg_loss_ss
-
-                self.__optimizer.zero_grad()
+                # 梯度反向传播
                 batch_loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.__model.parameters(), max_norm=5.0)
-                self.__optimizer.step()
+
+                self.__optimizer.step()  # 先用当前的梯度更新参数
+                # self.__scheduler.step()  # 然后更新下一次step要用的学习率
+                self.__optimizer.zero_grad()  # 清空梯度，为下一次迭代做准备
 
                 try:
                     total_slot_loss += slot_loss_alpha * slot_loss.cpu().item()
                     total_intent_loss += intent_loss_alpha * intent_loss.cpu().item()
-                    total_reg_si_loss += reg_si_alpha * reg_loss_si.cpu().item()
-                    total_reg_ss_loss += reg_ss_alpha * reg_loss_ss.cpu().item()
+                    total_aux_loss += aux_loss_alpha * aux_loss.cpu().item()
                 except AttributeError:
                     total_slot_loss += slot_loss_alpha * slot_loss.cpu().data.numpy()[0]
                     total_intent_loss += intent_loss_alpha * intent_loss.cpu().data.numpy()[0]
@@ -204,9 +248,8 @@ class Processor(object):
 
 
             print(
-                '[Epoch {:2d}]: The total slot loss on train data is {:2.6f}, intent data is {:2.6f}, ' \
-                's2i reg is {:2.6f}, s2s reg is {:2.6f}, cost about {:2.6} seconds.' \
-                ''.format(epoch, total_slot_loss, total_intent_loss, total_reg_si_loss, total_reg_ss_loss, time_con)
+                '[Epoch {:2d}]: The total slot loss is {:2.6f}, intent data is {:2.6f}, aux data is {:2.6f},' \
+                'cost about {:2.6} seconds.'.format(epoch, total_slot_loss, total_intent_loss, total_aux_loss, time_con)
             )
 
 
@@ -216,13 +259,6 @@ class Processor(object):
                 test_batch=self.__batch_size,
                 args=self.args
             )
-
-            # 动态更新学习率
-            old_lr = self.__optimizer.param_groups[0]['lr']
-            self.__scheduler.step(dev_sent_acc_score)
-            new_lr = self.__optimizer.param_groups[0]['lr']
-            if new_lr < old_lr:
-                print(f"【Learning rate reduced from {old_lr} to {new_lr}】")
 
             fitlog.add_metric({
                 "dev": {
@@ -306,13 +342,9 @@ class Processor(object):
         """
 
         if if_dev:
-            ss, pred_slot, real_slot, pred_intent, real_intent = self.prediction(
-                self.__model, self.__dataset, "dev", test_batch, args
-            )
+            ss, pred_slot, real_slot, pred_intent, real_intent = self.prediction("dev", test_batch, args)
         else:
-            ss, pred_slot, real_slot, pred_intent, real_intent = self.prediction(
-                self.__model, self.__dataset, "test", test_batch, args
-            )
+            ss, pred_slot, real_slot, pred_intent, real_intent = self.prediction("test", test_batch, args)
 
         num_intent = len(self.__dataset.intent_alphabet)
 
@@ -343,79 +375,6 @@ class Processor(object):
 
         return slot_f1_score, intent_f1_score, slot_acc_score, intent_acc_score, sent_acc
 
-    def calculate_reg_loss_si(self, probs_per_token_intent, probs_per_token_slot, padding_mask, epsilon=1e-10):
-        """
-        计算 Intent-Slot 正则化损失。
-        对每个 token，计算由其意图预测引导的“期望槽位分布”，并用其指导真实的槽位预测。
-        期望槽位分布的计算基于“锐化”后的先验知识。
-
-        Args:
-            probs_per_token_intent (Tensor): 模型的词元级意图预测概率, shape: [B, L, K]
-            probs_per_token_slot (Tensor): 模型的词元级槽位预测概率, shape: [B, L, M]
-            padding_mask (Tensor): padding 掩码, True 代表是 padding 位置, shape: [B, L]
-        """
-        # --- Step 1: 计算每个 token 上的期望意图分布 ---
-        # 使用的是 P(Intent|Slot) 的先验知识 self.P_cond_SI
-        # 逻辑: q_S_t · P(I|S)
-        # 矩阵维度: [B, L, M] @ [M, K] -> [B, L, K]
-        # M = num_slots, K = num_intents
-        p_intent_expected = probs_per_token_slot @ self.__P_cond_SI
-
-        # --- Step 2: 计算 token-wise 的交叉熵损失 ---
-        # 我们希望模型的意图预测分布 q(I) (probs_per_token_intent)
-        # 逼近我们基于槽位预测推导出的期望意图分布 p(I) (p_intent_expected)。
-        # 交叉熵 H(p, q) = -Σ p(x) * log(q(x))
-        # [B, L, K]
-        token_wise_loss = -torch.sum(p_intent_expected * torch.log(probs_per_token_intent + epsilon), dim=-1)
-
-        # --- Step 3: 对损失进行聚合 ---
-        # 使用掩码，只对真实 token 的损失进行求和，True for no padding
-        loss = torch.sum(token_wise_loss * padding_mask.float())
-
-        return loss
-
-    def calculate_reg_loss_ss(self, probs_per_token_slot, padding_mask, epsilon=1e-10):
-        """
-        计算 Slot-Slot 转移概率一致性的 KL 散度损失。
-        使用锐化后的先验知识 P_sharpened_SS。
-
-        Args:
-            probs_per_token_slot (Tensor): 模型的词元级槽位预测概率, shape: [B, L, M]
-            padding_mask (Tensor): padding 掩码, True 代表是 padding 位置, shape: [B, L]
-        """
-        # 获取 'O' 的索引
-        o_index = self.__dataset.slot_alphabet.get_index('O')
-
-        # 创建一个 mask 来排除 'O' 作为前置槽位
-        # M 是槽位总数
-        M = probs_per_token_slot.size(-1)
-        # 创建一个全1的向量，只把 'O' 的位置设为 0
-        not_o_mask = torch.ones(M).cuda()
-        not_o_mask[o_index] = 0
-
-        # 计算模型内生的经验转移概率矩阵 Q_trans_SS (这部分逻辑不变)
-        p_prev = probs_per_token_slot[:, :-1, :]
-        p_curr = probs_per_token_slot[:, 1:, :]
-        Q_joint_trans_per_step = p_prev.unsqueeze(-1) * p_curr.unsqueeze(-2)
-
-        # padding_mask: True for real token
-        valid_transitions_mask = (padding_mask[:, :-1] & padding_mask[:, 1:]).float()
-        Q_joint_trans_per_step *= valid_transitions_mask.unsqueeze(-1).unsqueeze(-1)
-
-        Q_joint_trans_sum = torch.sum(Q_joint_trans_per_step, dim=(0, 1))
-
-        # 在计算前，将与 'O' 相关的联合信念清零 ---
-        # not_o_mask.unsqueeze(-1) -> [M, 1]
-        # 这样乘法会广播，将 Q_joint_trans_sum 的第 o_index 行全部置为 0
-        Q_joint_trans_sum_masked = Q_joint_trans_sum * not_o_mask.unsqueeze(-1)
-
-        Q_prev_sum = torch.sum(Q_joint_trans_sum_masked, dim=1)
-        Q_trans_SS = torch.div(Q_joint_trans_sum_masked, Q_prev_sum.unsqueeze(-1) + epsilon)
-
-        # 比较模型内生的转移矩阵 Q_trans_SS 和锐化后的先验转移矩阵 P_sharpened_SS
-        loss = F.kl_div((Q_trans_SS + epsilon).log(), self.__P_trans_SS, reduction='sum')
-        return loss
-
 
     @staticmethod
     def validate(model_path, dataset, batch_size, num_intent, args):
@@ -428,9 +387,7 @@ class Processor(object):
         else:
             model = torch.load(model_path, map_location=torch.device('cpu'))
 
-        ss, pred_slot, real_slot, pred_intent, real_intent = Processor.prediction(
-            model, dataset, "test", batch_size, args
-        )
+        ss, pred_slot, real_slot, pred_intent, real_intent = Processor.prediction("test", batch_size, args)
 
         # To make sure the directory for save error prediction.
         mistake_dir = os.path.join(dataset.save_dir, "error")
@@ -460,53 +417,71 @@ class Processor(object):
 
         return slot_f1_score, intent_f1_score, intent_acc_score, sent_acc
 
-    @staticmethod
-    def prediction(model, dataset, mode, batch_size, args):
-        model.eval()
+    def prediction(self, mode, batch_size, args):
+        self.__model.eval()
 
         if mode == "dev":
-            dataloader = dataset.batch_delivery('dev', batch_size=batch_size, shuffle=False, is_digital=False)
+            dataloader = self.__dataset.batch_delivery('dev', batch_size=batch_size, shuffle=False, is_digital=False)
         elif mode == "test":
-            dataloader = dataset.batch_delivery('test', batch_size=batch_size, shuffle=False, is_digital=False)
+            dataloader = self.__dataset.batch_delivery('test', batch_size=batch_size, shuffle=False, is_digital=False)
         else:
             raise Exception("Argument error! mode belongs to {\"dev\", \"test\"}.")
 
         pred_slot, real_slot = [], []
         pred_intent, real_intent = [], []
         all_token = []
+
         for text_batch, slot_batch, intent_batch in tqdm(dataloader, ncols=80):
-            padded_text, [sorted_slot, sorted_intent], seq_lens = dataset.add_padding(
-                text_batch, [(slot_batch, False), (intent_batch, False)],
-                digital=False
+            real_slot.extend(slot_batch)
+            real_intent.extend(intent_batch)
+            all_token.extend(text_batch)
+
+            # 1. 使用模型的tokenizer进行编码
+            #    注意：model对象里应该保存了tokenizer
+            tokenized_inputs = self.tokenizer(
+                text_batch,
+                is_split_into_words=True,
+                padding='longest',
+                truncation=True,
+                return_tensors='pt',
+                max_length=120
             )
-            real_slot.extend(sorted_slot)
-            all_token.extend([pt[:seq_lens[idx]] for idx, pt in enumerate(padded_text)])
-            for intents in list(Evaluator.expand_list(sorted_intent)):
-                if '#' in intents:
-                    real_intent.append(intents.split('#'))
-                else:
-                    real_intent.append([intents])
 
-            digit_text = dataset.word_alphabet.get_index(padded_text)
-            var_text = torch.LongTensor(digit_text)
+            input_ids  = tokenized_inputs['input_ids']
             if args.gpu:
-                var_text = var_text.cuda()
+                input_ids = input_ids.cuda()
 
-            # todo 第二个
-            _, intent_probs, _, _, slot_predicts, _ = model(var_text)
+            # 模型调用预测函数
+            _, intent_probs, _, _, slot_predicts, _ = self.__model(input_ids)
 
             predicted_intent_labels_bool = (intent_probs > args.intent_threshold)
             predicted_slot_labels = slot_predicts # (B, S)
 
-            actual_current_batch_size = predicted_intent_labels_bool.size(0)
-            for i in range(actual_current_batch_size):
-                current_seq_len = seq_lens[i]  # 获取当前序列的实际长度
+            for i in range(len(text_batch)):
+                original_len = len(text_batch[i]) # 原始单词数量
+
                 # 处理意图
                 true_intent_indices = predicted_intent_labels_bool[i].nonzero(as_tuple=True)[0].tolist()
-                pred_intent.append(dataset.intent_alphabet.get_instance(true_intent_indices))
+                pred_intent.append(self.__dataset.intent_alphabet.get_instance(true_intent_indices))
+
                 # 处理槽位
-                current_predicted_slot_indices = predicted_slot_labels[i]  # 形状是 (max_seq_len,)
-                pred_slot.append(dataset.slot_alphabet.get_instance(current_predicted_slot_indices[:current_seq_len]))
+                word_ids = tokenized_inputs.word_ids(batch_index=i)
+
+                previous_word_idx = None
+                predicted_slots_for_words = []  # 存放对齐后的标签ID
+
+                for token_idx, word_idx in enumerate(word_ids):
+                    # 跳过特殊标记 [CLS], [SEP]
+                    if word_idx is None:
+                        continue
+                    # 如果这是一个新单词的第一个 Token
+                    if word_idx != previous_word_idx:
+                        # 就采纳这个 Token 的预测作为该单词的预测
+                        predicted_slots_for_words.append(predicted_slot_labels[i][token_idx])
+                    # 更新上一个单词的索引
+                    previous_word_idx = word_idx
+
+                pred_slot.append(self.__dataset.slot_alphabet.get_instance(predicted_slots_for_words))
 
 
         if 'MixSNIPS' in args.data_dir or 'MixATIS' in args.data_dir or 'DSTC' in args.data_dir:
@@ -520,8 +495,7 @@ class Processor(object):
                 idx = idx + len(line)
                 writer.writelines("\n")
 
-        model.train()
-
+        self.__model.train()
         return all_token, pred_slot, real_slot, pred_intent, real_intent
 
 
@@ -560,10 +534,10 @@ class Evaluator(object):
             if p_slot == r_slot and p_intent == r_intent:
                 correct_count += 1.0
             # else:
-            #     print(p_slot)
-            #     print(r_slot)
-            #     print(p_intent)
-            #     print(r_intent)
+            #     print(p_slot[:5])
+            #     print(r_slot[:5])
+            #     print(p_intent[:5])
+            #     print(r_intent[:5])
             total_count += 1.0
 
         return 1.0 * correct_count / total_count

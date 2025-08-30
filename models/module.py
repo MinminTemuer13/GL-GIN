@@ -12,7 +12,7 @@ from models.LSTM import LSTMLayer
 from models.RotrayPositionalEmbedding import RotaryEmbedding
 from models.SlotDecoder import SlotDecoder
 
-from transformers import AutoModel, AutoTokenizer
+from transformers import AutoModel
 
 
 class ModelManager(nn.Module):
@@ -29,17 +29,12 @@ class ModelManager(nn.Module):
         self.padding_idx = self.__args.padding_idx
 
         # 1. 初始编码层（词嵌入编码|预训练模型）
-        # self.__embedding = nn.Embedding(num_word, self.__args.embedding_dim, padding_idx=self.padding_idx)
-
-        self.tokenizer = AutoTokenizer.from_pretrained("roberta-base")
-        self.__pretrained_encoder = AutoModel.from_pretrained("roberta-base")
+        self.__pretrained_encoder = AutoModel.from_pretrained("/cowed/zhihai.wang/remote/GL-GIN/deberta-v3-base-offline")
 
         pretrained_output_dim = self.__pretrained_encoder.config.hidden_size
-
-        # self.__projection_layer = nn.Linear(pretrained_output_dim, self.__args.d_model)
+        self.__projection_layer = nn.Linear(pretrained_output_dim, self.__args.d_model)
         # self.__projection_layer = nn.Identity()
-        self.__lstm_layer = LSTMLayer(pretrained_output_dim, self.__args.d_model, self.__args.dropout_rate)
-
+        # self.__lstm_layer = LSTMLayer(pretrained_output_dim, self.__args.d_model, self.__args.dropout_rate)
 
         d_ff = int(self.__args.d_model * self.__args.d_ff_multiplier)
         self.__encoder = Encoder(
@@ -52,8 +47,8 @@ class ModelManager(nn.Module):
         )
 
         # 特征投影层：从共享特征映射到意图和槽位的特定空间
-        # self.intent_proj = nn.Linear(self.__args.d_model, self.__args.d_model)
-        # self.slot_proj = nn.Linear(self.__args.d_model, self.__args.d_model)
+        self.__intent_proj = nn.Linear(self.__args.d_model, self.__args.d_model)
+        self.__slot_proj = nn.Linear(self.__args.d_model, self.__args.d_model)
         self.__intent_lstm_layer = LSTMLayer(self.__args.d_model, self.__args.d_model, self.__args.dropout_rate)
         self.__slot_lstm_layer = LSTMLayer(self.__args.d_model, self.__args.d_model, self.__args.dropout_rate)
 
@@ -116,28 +111,32 @@ class ModelManager(nn.Module):
         print('End of summary. Now training can begin.')
         print('=' * 40 + '\n')
 
-    def forward(self, text_token_ids):
+    def forward(self, input_ids):
         # 0.1 为与训练模型生成注意力掩码，(batch_size, seq_len), True for non-pad
-        attention_mask = (text_token_ids != self.padding_idx).long()
+        attention_mask = (input_ids != self.padding_idx).long()
 
         # 1 使用预训练模型进行编码
         outputs = self.__pretrained_encoder(
-            input_ids=text_token_ids,
+            input_ids=input_ids,
             attention_mask=attention_mask
         )
-        roberta_output = outputs.last_hidden_state
+        shared_hiddens = outputs.last_hidden_state
 
         # 1->2.1 为其它模块生成 padding_mask，(batch_size, seq_len), True for pad
-        padding_mask = (text_token_ids == self.padding_idx)
-        # 1->2.2 特征维度转换，从 d_roberta -> d_model
-        # embeddings = self.__embedding(text_token_ids)
-        # embeddings = self.projection_layer(roberta_output)
-        hiddens = self.__lstm_layer(roberta_output, padding_mask)
+        padding_mask = (input_ids == self.padding_idx)
+        # 1->2.2 特征维度转换，从 d_pretrained -> d_model
+        # hiddens = self.__embedding(text_token_ids)
+        # todo 调整了维度大小之后也不需要了 hiddens = self.__projection_layer(pretrained_output)
+        # hiddens = self.__lstm_layer(pretrained_output, padding_mask)
 
         # 2. Encoder
-        shared_hiddens, affinity_scores, _ = self.__encoder(hiddens, padding_mask)
+        # shared_hiddens, affinity_scores, _ = self.__encoder(hiddens, padding_mask)
+        # shared_hiddens = hiddens
+        affinity_scores = None
 
         # 2->3. 特征投影
+        # h_intent = self.__intent_proj(shared_hiddens)
+        # h_slot = self.__slot_proj(shared_hiddens)
         h_intent = self.__intent_lstm_layer(shared_hiddens, padding_mask)
         h_slot = self.__slot_lstm_layer(shared_hiddens, padding_mask)
 
@@ -145,15 +144,14 @@ class ModelManager(nn.Module):
         intent_hiddens, slot_hiddens = self.__interaction_module(h_intent, h_slot, padding_mask, affinity_scores)
 
         # 4.1 Intent Decoder
-        intent_scores, intent_probs, intent_probs_per_token = self.__intent_decoder(intent_hiddens, padding_mask)
+        intent_scores, intent_probs, intent_logits_per_token = self.__intent_decoder(intent_hiddens, padding_mask)
 
         # 4.2 Slot Decoder
         slot_emissions = self.__slot_decoder(slot_hiddens)
 
         # 5. crf解码
-        crf_mask = (text_token_ids != self.padding_idx).to(torch.uint8)
-        slot_predicts = self.crf.decode(slot_emissions, mask=crf_mask)
+        slot_predicts = self.crf.decode(slot_emissions, mask=attention_mask.bool())
         # 5.1 Tensor解码
         slot_probs_per_token = F.softmax(slot_emissions, dim=-1)
 
-        return intent_scores, intent_probs, intent_probs_per_token, slot_emissions, slot_predicts, slot_probs_per_token
+        return intent_scores, intent_probs, intent_logits_per_token, slot_emissions, slot_predicts, slot_probs_per_token
