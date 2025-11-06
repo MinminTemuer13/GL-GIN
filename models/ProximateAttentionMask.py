@@ -7,9 +7,6 @@ import math
 
 
 class ProximateAttentionMask(nn.Module):
-    """
-    采用双线性注意力机制的分层注意力实现，以增强亲和关系提取能力。
-    """
     def __init__(self, d_model):
         super(ProximateAttentionMask, self).__init__()
         self.d_model = d_model
@@ -26,7 +23,7 @@ class ProximateAttentionMask(nn.Module):
 
     def compute_neighboring_scores(self, x_q, x_k):
         """
-        计算相邻token之间的注意力分数 (使用双线性变换)
+        计算相邻token之间的注意力分数
         """
         batch_size, seq_len, _ = x_q.size()
 

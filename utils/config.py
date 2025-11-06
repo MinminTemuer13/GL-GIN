@@ -1,7 +1,7 @@
 import argparse
 import torch
 
-parser = argparse.ArgumentParser(description='Configuration for a GAT-based SLU Model')
+parser = argparse.ArgumentParser(description='Configuration for SSS-SLU Model')
 
 # --- Dataset and General Parameters ---
 parser.add_argument('--data_dir', '-dd', help='Dataset file path', type=str, default='./data/MixSNIPS_clean')
@@ -18,15 +18,15 @@ parser.add_argument('--early_stop', action='store_true', help='Enable early stop
 parser.add_argument('--patience', '-pa', help='Patience for early stopping', type=int, default=10)
 parser.add_argument('--num_epoch', '-ne', help='Number of training epochs', type=int, default=50)
 # todo
-parser.add_argument('--batch_size', '-bs', help='Batch size for training', type=int, default=24)
+parser.add_argument('--batch_size', '-bs', help='Batch size for training', type=int, default=64)
 
 # todo
 parser.add_argument('--l2_penalty', '-l2p', help='L2 regularization penalty',
                     type=float, default=0.1)
 parser.add_argument("--pretrained_learning_rate", '-plr', help='Initial learning rate',
-                    type=float, default=0.000005)
+                    type=float, default=0.000004)
 parser.add_argument("--learning_rate", '-lr', help='Initial learning rate',
-                    type=float, default=0.000015)
+                    type=float, default=0.000016)
 parser.add_argument('--dropout_rate', '-dr', help='General dropout rate for all modules',
                     type=float, default=0.4)
 
@@ -58,7 +58,7 @@ parser.add_argument('--n_heads_encoder', '-nhe', help='Number of attention heads
 
 # --- Interaction Module (GAT) Parameters ---
 parser.add_argument('--n_layers_gat', '-nlg', help='Number of GAT layers in the interaction module',
-                    type=int, default=2)
+                    type=int, default=3)
 parser.add_argument('--n_heads_gat', '-nhg', help='Number of attention heads in GAT',
                     type=int, default=8)
 
